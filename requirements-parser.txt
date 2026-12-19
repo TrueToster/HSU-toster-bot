@@ -1,0 +1,5 @@
+# Нужны ТОЛЬКО если "artifact_parser_enabled": true. Плюс системный пакет tesseract-ocr.
+opencv-python
+numpy
+pillow
+pytesseract

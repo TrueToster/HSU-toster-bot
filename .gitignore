@@ -1,0 +1,6 @@
+config.json
+data/
+node_modules/
+__pycache__/
+*.pyc
+README.md

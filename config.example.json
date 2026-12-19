@@ -1,0 +1,67 @@
+{
+  "token": "ВСТАВЬТЕ_ТОКЕН_ОТ_BOTFATHER",
+  "proxy": "socks5://192.168.1.42:10808",
+  "api_base": "https://api.telegram.org",
+  "bot_username": "hsu_toster_bot",
+
+  "admin_password": "Лера",
+  "developer_usernames": ["true_toster"],
+  "developer_links": {
+    "github": "https://github.com/TrueToster",
+    "telegram": "@true_toster",
+    "discord": "true_toster"
+  },
+
+  "timezone": "Europe/Moscow",
+  "utc_offset_minutes": 180,
+  "birthday_hour": 9,
+  "birthday_minute": 0,
+  "birthday_mention_emoji": "🥳",
+  "default_greeting": "🎉 С днём рождения %user&! 🎂",
+
+  "data_dir": "data",
+  "max_tables_per_user": 2,
+  "max_screenshots_per_batch": 40,
+
+  "scheduler_interval_sec": 20,
+  "ping_per_message": 4,
+  "ping_delay_sec": 3.2,
+
+  "model_python": "",
+  "tesseract_cmd": "",
+  "model_timeout_sec": 240,
+  "model_concurrency": 2,
+
+  "models": {
+    "ap-v1": {
+      "script": "models/ap-v1/artifact_parser.py",
+      "templates_dir": "models/ap-v1/templates/modules",
+      "harvest_flag": "--harvest"
+    },
+    "ap-v2": {
+      "script": "models/ap-v2/artifact_parserv2.py",
+      "templates_dir": null,
+      "harvest_flag": null
+    }
+  },
+
+  "type_aliases": { "Shiiit": "Щит" },
+
+  "artifact_types": [
+    { "name": "Добыча",    "emoji": "🟣", "modules": ["Кризис", "Водородная ракета"] },
+    { "name": "Щит",       "emoji": "🔵", "modules": ["Омега"] },
+    { "name": "Бой",       "emoji": "🟢", "modules": ["Укрепление", "Дельта ракета"] },
+    { "name": "Транспорт", "emoji": "🟡", "modules": ["Торговый бум"] },
+    { "name": "Дрон",      "emoji": "🟠", "modules": ["Ракетный", "Цербер"] },
+    { "name": "Оружие",    "emoji": "🔴", "modules": ["Лазер", "Ракетная установка"] }
+  ],
+
+  "tones": [
+    { "name": "Темное",  "emoji": "⚫", "aliases": ["⬛", "🖤"] },
+    { "name": "Светлое", "emoji": "⚪", "aliases": ["⬜", "🤍"] }
+  ],
+
+  "icon_map": {
+    "_comment": "Имя шаблона иконки из models/ap-v1/templates/modules (без _N) -> [\"Тип\", номер модуля]. Пример: \"module_spike\": [\"Оружие\", 1]. Что не заполнено — в таблицу попадёт модуль «не определён» (?)."
+  }
+}
