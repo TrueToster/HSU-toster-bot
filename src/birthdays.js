@@ -1,4 +1,5 @@
 'use strict';
+// Дни рождения. Картинка — @napi-rs/canvas.
 const path = require('path');
 const { esc } = require('./tables');
 
@@ -26,6 +27,7 @@ function stripQuotes(s) {
 const p2 = n => String(n).padStart(2, '0');
 const fmtDate = r => `${p2(r.day)}.${p2(r.month)}` + (r.year ? `.${r.year}` : '');
 const effectiveDay = (r, year) => (r.month === 2 && r.day === 29 && !isLeap(year) ? 28 : r.day);
+// today: {year, month, day}
 const dueOn = (records, d) => records.filter(r => r.month === d.month && effectiveDay(r, d.year) === d.day);
 const ageOn = (r, d) => (r.year ? d.year - r.year : null);
 function nextAge(r, t) {
@@ -46,6 +48,8 @@ function userRef(rec) {
   return esc(rec.name || '?');
 }
 
+// Первая строка — смайлик (всегда пишет бот; по id это скрытое упоминание), дальше — поздравление.
+// %user& -> @username, %age& -> возраст.
 function renderGreeting(rec, d, cfg) {
   const text = rec.greeting || cfg.default_greeting;
   const age = ageOn(rec, d);

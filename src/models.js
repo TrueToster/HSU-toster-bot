@@ -1,4 +1,5 @@
 'use strict';
+// Запуск моделей ap-v1 / ap-v2 как внешних процессов
 const fs = require('fs');
 const path = require('path');
 const { spawn, spawnSync } = require('child_process');

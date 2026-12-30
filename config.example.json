@@ -14,11 +14,16 @@
 
   "timezone": "Europe/Moscow",
   "utc_offset_minutes": 180,
+  "feature_defaults": { "birthdays": true, "ping": true, "holidays": true, "documents": false, "data": true, "menu": true },
+  "docs_limits": { "templates": 5, "fields": 30, "docs": 500, "valueLen": 500 },
+  "git_sync_interval_hours": 8,
+  "git_username": "x-access-token",
   "birthday_hour": 9,
   "birthday_minute": 0,
   "birthday_mention_emoji": "🥳",
   "default_greeting": "🎉 С днём рождения %user&! 🎂",
 
+  "artifact_parser_enabled": true,
   "data_dir": "data",
   "max_tables_per_user": 2,
   "max_screenshots_per_batch": 40,

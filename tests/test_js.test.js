@@ -70,3 +70,63 @@ test('разбор прокси', () => {
   const p = parseProxy('socks5://u:p%40@h:1080'); assert.deepEqual([p.host, p.port, p.user, p.password], ['h', 1080, 'u', 'p@']);
   assert.throws(() => parseProxy('http://h:1'));
 });
+
+test('данные лежат за проектом', () => {
+  const path = require('path'); const { ROOT, DATA_ROOT } = require('../src/config');
+  assert.equal(path.basename(DATA_ROOT), path.basename(ROOT) + '_DATA');
+  assert.equal(path.dirname(DATA_ROOT), path.dirname(ROOT));
+});
+
+test('splitArgs: кавычки', () => {
+  const { splitArgs } = require('../src/util');
+  assert.deepEqual(splitArgs('add 01.05 "Первомай" «Ура, праздник!»'), ['add', '01.05', 'Первомай', 'Ура, праздник!']);
+});
+
+// ---- новые модули: splitArgs, archive, DocSpace, gitsync.checkUrl
+const { splitArgs: sa2 } = require('../src/util');
+const archive = require('../src/archive');
+const { DocSpace, DocError } = require('../src/docs/engine');
+const { checkUrl, checkBranch } = require('../src/gitsync');
+const fsx = require('fs'), osx = require('os'), pathx = require('path');
+
+test('splitArgs: кавычки, пары N:"v", запятая после кавычки', () => {
+  assert.deepEqual(sa2('create "Досье игрока" Иван'), ['create', 'Досье игрока', 'Иван']);
+  assert.deepEqual(sa2('1:"Иван Иванов", 2:"x"'), ['1:Иван Иванов', '2:x']);
+  assert.deepEqual(sa2('2="Иван Иванов"'), ['2=Иван Иванов']);
+  assert.deepEqual(sa2('«а б» “в г”'), ['а б', 'в г']);
+});
+test('archive: tar.gz туда-обратно с кириллицей и защита от ../', () => {
+  const files = [{ path: 'docs/Досье игрока/Очень длинное имя документа номер один.json', data: Buffer.from('{"a":1}') }, { path: 'birthdays.json', data: Buffer.from('[]') }];
+  const back = archive.unpack(archive.pack(files));
+  assert.equal(back.length, 2); assert.equal(back[0].path, files[0].path); assert.equal(back[0].data.toString(), '{"a":1}');
+  assert.throws(() => archive.unpack(archive.pack([{ path: '../evil.json', data: Buffer.from('x') }])));
+});
+test('DocSpace: шаблоны, типы, документы, запросы, лимит', () => {
+  const dir = fsx.mkdtempSync(pathx.join(osx.tmpdir(), 'ds-')); const s = new DocSpace(dir, { templates: 2 }); s.ensure();
+  s.createTemplate('Досье'); s.addField('Досье', 'Имя', { kind: 'text' }); s.addField('Досье', 'Группа', { kind: 'one', values: ['1', '2'] });
+  s.createDoc('Досье', 'Иван'); s.setValues('Иван', [{ id: 1, raw: 'Иван Иванов' }, { id: 2, raw: '2' }]);
+  assert.throws(() => s.setValues('Иван', [{ id: 2, raw: '9' }]), DocError);
+  s.setValues('Иван', [{ id: 1, raw: '-' }, { id: 2, raw: 'null' }]);
+  const d = s.loadDoc(s.findDoc('Иван')).doc.values; assert.equal(d['1'], 'Иван Иванов'); assert.equal(d['2'], null);
+  s.createDoc('Досье', 'Анна'); s.setValues('Анна', [{ id: 2, raw: '1' }]);
+  assert.deepEqual(s.query('Досье', { where: [{ id: 2, op: '=', value: '1' }] }).rows.map(r => r.name), ['Анна']);
+  assert.deepEqual(s.query('Досье', { where: [{ id: '*', op: '~', value: 'иванов' }] }).rows.map(r => r.name), ['Иван']);
+  s.delField('Досье', 1); assert.equal('1' in s.loadDoc(s.findDoc('Иван')).doc.values, false);
+  assert.equal(s.addField('Досье', 'Новый', { kind: 'text' }).field.id, 3);   // номера не переиспользуются
+  s.createTemplate('Т2'); assert.throws(() => s.createTemplate('Т3'), DocError);
+  assert.throws(() => s.createTemplate('a/b'), DocError);
+  fsx.rmSync(dir, { recursive: true, force: true });
+});
+test('gitsync: проверка ссылки и ветки', () => {
+  assert.ok(checkUrl('https://github.com/u/r.git', false));
+  assert.throws(() => checkUrl('https://x.y/z.git;rm', false)); assert.throws(() => checkUrl('file:///tmp/x', false)); assert.throws(() => checkUrl('ext::sh -c x', false));
+  assert.ok(checkUrl('file:///tmp/x.git', true)); assert.throws(() => checkBranch('-bad')); assert.equal(checkBranch('main'), 'main');
+});
+
+test('bot.splitText: длинный текст режется по строкам до 4096', () => {
+  const { Bot } = require('../src/bot');
+  const long = Array.from({ length: 400 }, (_, i) => `<b>строка ${i}</b> ` + 'x'.repeat(30)).join('\n');
+  const parts = Bot.prototype.splitText(long);
+  assert.ok(parts.length > 1 && parts.every(p => p.length <= 3900));
+  assert.equal(parts.join('\n'), long);
+});

@@ -1,21 +1,65 @@
 'use strict';
-const fs = require('fs');
-const path = require('path');
-const crypto = require('crypto');
+// Ядро групповой части: учёт участников, права, настройки группы, маршрутизация команд к функциям (features/).
+// Методы подмешиваются в Bot.
 const { TgApiError, TgNetworkError } = require('./tg');
 const bd = require('./birthdays');
 const { esc } = require('./tables');
+const { fmt, HELP_HEAD, HELP_CORE } = require('./texts');
+const { sleep, userName, UserError } = require('./util');
+const fs = require('fs');
+const path = require('path');
 
-const PERMS = { ping: false, birthdays_add: false, birthdays_del: false, birthdays_edit: false, birthdays_image_set: false,
-  birthdays_setself: true, birthdays_setchat: false, edit_perms: false };
-const SUB_PERM = { add: 'birthdays_add', del: 'birthdays_del', edit: 'birthdays_edit', image_set: 'birthdays_image_set', setself: 'birthdays_setself', setchat: 'birthdays_setchat' };
+const CORE_PERMS = { edit_perms: false, edit_settings: false };
+const ON_WORDS = ['on', 'вкл', 'true', '1', 'enable', 'yes'];
+const OFF_WORDS = ['off', 'выкл', 'false', '0', 'disable', 'no'];
 const CMD_RE = /^\/(\w+)(?:@(\w+))?(?:[ \t\r\n]+([\s\S]*))?$/;
-const sleep = ms => new Promise(r => setTimeout(r, ms));
-const userName = u => [u.first_name, u.last_name].filter(Boolean).join(' ') || u.username || String(u.id);
-const newRid = () => crypto.randomBytes(4).toString('hex');
-class UserError extends Error {}
 
 const methods = {
+  // ---- функции (features)
+  featureEnabled(g, name) {
+    const ov = (g.settings && g.settings.features) || {};
+    if (name in ov) return !!ov[name];
+    const f = this.featureByName.get(name);
+    const d = this.cfg.feature_defaults || {};
+    return !!(name in d ? d[name] : f.default);
+  },
+  permDefaults() {
+    const d = { ...CORE_PERMS };
+    for (const f of this.features) Object.assign(d, f.perms);
+    return d;
+  },
+  debugHelpItems() {
+    const items = ['<code>time YYYY-MM-DD HH:MM|reset</code>', '<code>members</code>', '<code>dump</code>'];
+    for (const f of this.features) items.push(...f.debugHelp);
+    return items;
+  },
+  async notifyClock(g) {
+    for (const f of this.features) { try { await f.onClockChange(g); } catch (e) { this.log.error(`feature ${f.name}.onClockChange: ${e && e.stack}`); } }
+  },
+  // папка данных функции для группы: data/features/<функция>/<id группы>/ (создаётся при обращении)
+  featureDir(g, name) {
+    const p = path.join(this.cfg.dataDir, 'features', name, String(g.id));
+    fs.mkdirSync(p, { recursive: true });
+    return p;
+  },
+  // небольшой словарь настроек функции внутри JSON группы (после изменения вызовите store.saveGroup)
+  featureData(g, name) {
+    g.data = g.data || {};
+    return (g.data[name] = g.data[name] || {});
+  },
+  groupHelp(g) {
+    const parts = [fmt(HELP_HEAD, { bot: this.username })];
+    for (const f of this.features) if (!g || this.featureEnabled(g, f.name)) { const h = f.help(); if (h) parts.push(h); }
+    parts.push(fmt(HELP_CORE, {
+      bot: this.username, dev: this.cfg.developer_usernames[0],
+      perms: Object.keys(this.permDefaults()).map(p => `<code>${p}</code>`).join(', '),
+      features: this.features.map(f => `<code>${f.name}</code>`).join(', '),
+      debug: this.debugHelpItems().map(x => `<code>/debug@${this.username}</code> ${x}`).join('\n'),
+    }));
+    return parts.join('\n\n');
+  },
+
+  // ---- учёт групп / участников
   touchGroup(chat) {
     const g = this.store.group(chat.id); let changed = false;
     for (const [k, v] of [['title', chat.title || ''], ['username', chat.username || null], ['type', chat.type]]) if (g[k] !== v) { g[k] = v; changed = true; }
@@ -28,7 +72,7 @@ const methods = {
     const rec = { u: u.username || null, n: userName(u) }; const cur = g.members[String(u.id)];
     if (!cur || cur.u !== rec.u || cur.n !== rec.n) {
       g.members[String(u.id)] = rec;
-      for (const r of g.birthdays) if (!r.uid && u.username && (r.username || '').toLowerCase() === u.username.toLowerCase()) { r.uid = u.id; r.name = userName(u); }
+      for (const f of this.features) { try { f.onUserSeen(g, u); } catch (e) { this.log.error(`feature ${f.name}.onUserSeen: ${e && e.stack}`); } }
       this.store.saveGroup(g.id);
     }
   },
@@ -46,6 +90,7 @@ const methods = {
     else this.seeUser(g, nm.user);
   },
 
+  // ---- права
   async ownerId(chatId) {
     const c = this.creators.get(chatId);
     if (c && Date.now() - c[0] < 300000) return c[1];
@@ -58,12 +103,13 @@ const methods = {
   async privileged(chatId, user) { return this.isDev(user) || user.id === await this.ownerId(chatId); },
   async allowed(g, perm, user) {
     if (await this.privileged(g.id, user)) return true;
-    const p = g.perms[perm] || { all: PERMS[perm], allow: [], deny: [] };
+    const p = g.perms[perm] || { all: this.permDefaults()[perm], allow: [], deny: [] };
     const match = lst => lst.some(e => (e.uid && e.uid === user.id) || (e.username && e.username.toLowerCase() === (user.username || '').toLowerCase()));
     if (match(p.allow)) return true;
     return p.all && !match(p.deny);
   },
 
+  // ---- разбор сообщения
   async onGroup(m) {
     const chat = m.chat; const g = this.touchGroup(chat);
     if (m.migrate_to_chat_id) { this.store.moveGroup(chat.id, m.migrate_to_chat_id); return; }
@@ -76,15 +122,65 @@ const methods = {
     const spans = [];
     for (const e of ents || []) if (e.type === 'text_mention') { this.seeUser(g, e.user); spans.push([e.offset, e.length, `@#${e.user.id}`]); }
     for (const [off, len, rep] of spans.sort((a, b) => b[0] - a[0])) text = text.slice(0, off) + rep + text.slice(off + len);
+    for (const f of this.features) if (this.featureEnabled(g, f.name)) { try { await f.onMessage(g, m); } catch (e) { this.log.error(`feature ${f.name}.onMessage: ${e && e.stack}`); } }
+    // мастера (кнопочный вариант): следующее сообщение пользователя уходит в ожидающий обработчик
+    const wkey = m.from ? `${chat.id}:${m.from.id}` : null; const w = wkey && this.inputWait.get(wkey);
+    if (w) {
+      this.inputWait.delete(wkey);
+      if (Date.now() <= w.until && !/^\//.test(text.trim())) {
+        const ctx0 = { m, g, chat: chat.id, user: m.from, args: text, thread: m.is_topic_message ? m.message_thread_id : undefined };
+        try { await w.fn(m, text.trim(), ctx0); } catch (e) { this.log.error('input handler: ' + (e && e.stack)); }
+        return;
+      }
+    }
     const mt = CMD_RE.exec(text.trim()); if (!mt) return;
     const cmd = mt[1].toLowerCase(), suffix = mt[2], args = (mt[3] || '').trim();
     if (suffix && suffix.toLowerCase() !== this.username.toLowerCase()) return;
     const ctx = { m, g, chat: chat.id, user: m.from, args, thread: m.is_topic_message ? m.message_thread_id : undefined };
-    const fn = { ping: this.cmdPing, birthdays: this.cmdBirthdays, perms: this.cmdPerms, debug: this.cmdDebug, help: this.cmdHelp, start: this.cmdHelp }[cmd];
-    if (fn) await fn.call(this, ctx);
+    const core = { perms: this.cmdPerms, settings: this.cmdSettings, debug: this.cmdDebug, help: this.cmdHelp, start: this.cmdHelp }[cmd];
+    if (core) return core.call(this, ctx);
+    const f = this.featureByCmd.get(cmd);
+    if (f) {
+      if (!this.featureEnabled(g, f.name))
+        return this.reply(ctx, `🚫 Функция «${esc(f.title)}» отключена в этой группе. Включить может владелец группы: <code>/settings@${this.username} ${f.name} on</code>`);
+      await f.handle(cmd, ctx);
+    }
+  },
+  // ждать следующее сообщение этого пользователя в этом чате (до ttl секунд); команды (/...) отменяют ожидание
+  awaitInput(ctx, fn, ttl = 300) { this.inputWait.set(`${ctx.chat}:${ctx.user.id}`, { fn, until: Date.now() + ttl * 1000 }); },
+  cancelInput(ctx) { this.inputWait.delete(`${ctx.chat}:${ctx.user.id}`); },
+  async groupCallback(cq) {
+    const chat = cq.message.chat; const g = this.touchGroup(chat); this.seeUser(g, cq.from);
+    const mt = /^f:([a-z_]+):([\s\S]*)$/.exec(cq.data || ''); let alert;
+    try {
+      const f = mt && this.featureByName.get(mt[1]);
+      if (!f) alert = 'Эта кнопка устарела.';
+      else if (!this.featureEnabled(g, f.name)) alert = `Функция «${f.title}» отключена в этой группе.`;
+      else alert = await f.onCallback(cq, g, mt[2], { chat: chat.id, mid: cq.message.message_id, user: cq.from, thread: cq.message.is_topic_message ? cq.message.message_thread_id : undefined, g });
+    } catch (e) { this.log.error(`callback ${cq.data}: ${e && e.stack}`); alert = 'Внутренняя ошибка'; }
+    const ans = { callback_query_id: cq.id };
+    if (typeof alert === 'string') { ans.text = alert; ans.show_alert = true; }
+    try { await this.api.call('answerCallbackQuery', ans, { retries: 0 }); } catch { /* ignore */ }
+  },
+  // папка данных группы: data/groups/<id>/ (рядом с groups/<id>.json)
+  groupDir(g) { const p = path.join(this.cfg.dataDir, 'groups', String(g.id)); fs.mkdirSync(p, { recursive: true }); return p; },
+  docSpace(g) { const { DocSpace } = require('./docs/engine'); return new DocSpace(this.groupDir(g), this.cfg.docs_limits || {}); },
+  // отправить файл пользователю в личку; false — если бот не может ему писать
+  async sendToUser(uid, name, data, mime, caption) {
+    try { await this.sendFile(uid, name, data, mime, { caption }); return true; }
+    catch (e) { if (e instanceof TgApiError) return false; throw e; }
+  },
+  // файл из сообщения (вложение или reply на сообщение с файлом) -> { name, data } | null
+  async fetchDocument(m, maxBytes) {
+    const d = m.document || (m.reply_to_message && m.reply_to_message.document); if (!d) return null;
+    if (d.file_size && d.file_size > maxBytes) throw new UserError(`Файл слишком большой (максимум ${Math.round(maxBytes / 1048576)} МБ).`);
+    const info = await this.api.call('getFile', { file_id: d.file_id });
+    const data = await this.api.download(info.file_path);
+    if (data.length > maxBytes) throw new UserError(`Файл слишком большой (максимум ${Math.round(maxBytes / 1048576)} МБ).`);
+    return { name: d.file_name || 'file', data };
   },
   reply(ctx, text, markup) { return this.send(ctx.chat, text, markup, { thread: ctx.thread, replyTo: ctx.m.message_id, silentFail: true }); },
-  deny(ctx) { return this.reply(ctx, 'У вас нет прав на эту команду.'); },
+  deny(ctx) { return this.reply(ctx, '⛔ У вас нет прав на эту команду.'); },
   resolve(g, tok) {
     if (tok.startsWith('@#')) { const uid = parseInt(tok.slice(2), 10); const mem = g.members[String(uid)] || {}; return { uid, username: mem.u || null, name: mem.n || String(uid) }; }
     const name = tok.replace(/^@/, '');
@@ -96,43 +192,16 @@ const methods = {
     if (r && r.from && !r.from.is_bot) return { uid: r.from.id, username: r.from.username || null, name: userName(r.from) };
     return null;
   },
-  cmdHelp(ctx) { return this.reply(ctx, this.groupHelp()); },
-
-  async cmdPing(ctx) {
-    const g = ctx.g;
-    if (!await this.allowed(g, 'ping', ctx.user)) return this.deny(ctx);
-    const m = /^(\S+)\s*([\s\S]*)$/.exec(ctx.args);
-    if (!m || m[1].toLowerCase() !== 'all') return this.reply(ctx, `Использование: <code>/ping@${this.username} all [текст]</code>`);
-    const extra = m[2];
-    const people = new Map();
-    for (const [sid, mem] of Object.entries(g.members)) people.set(+sid, mem.n);
-    try { for (const a of await this.api.call('getChatAdministrators', { chat_id: ctx.chat })) if (!a.user.is_bot && !people.has(a.user.id)) people.set(a.user.id, userName(a.user)); }
-    catch (e) { if (!(e instanceof TgApiError || e instanceof TgNetworkError)) throw e; }
-    if (!people.size) return this.reply(ctx, 'Пока я никого не знаю в этой группе.');
-    const ids = [...people.keys()]; const per = Math.max(1, +this.cfg.ping_per_message);
-    for (let i = 0; i < ids.length; i += per) {
-      let body = ids.slice(i, i + per).map(x => `<a href="tg://user?id=${x}">${esc(people.get(x))}</a>`).join(' ');
-      if (i === 0 && extra) body = esc(extra) + '\n' + body;
-      await this.send(ctx.chat, body, undefined, { thread: ctx.thread, silentFail: true });
-      if (i + per < ids.length) await sleep(this.cfg.ping_delay_sec * 1000);
-    }
-    try {
-      const total = await this.api.call('getChatMemberCount', { chat_id: ctx.chat });
-      if (total > people.size + 1) await this.reply(ctx, `Упомянуто ${people.size} из ${total - 1}: остальные ещё не писали в чат при мне.`);
-    } catch (e) { if (!(e instanceof TgApiError || e instanceof TgNetworkError)) throw e; }
+  resolve(g, tok) {
+    if (tok.startsWith('@#')) { const uid = parseInt(tok.slice(2), 10); const mem = g.members[String(uid)] || {}; return { uid, username: mem.u || null, name: mem.n || String(uid) }; }
+    const name = tok.replace(/^@/, '');
+    for (const [sid, mem] of Object.entries(g.members)) if ((mem.u || '').toLowerCase() === name.toLowerCase()) return { uid: +sid, username: mem.u, name: mem.n };
+    return { uid: null, username: name, name };
   },
-
-  async cmdBirthdays(ctx) {
-    const g = ctx.g, user = ctx.user;
-    const m = /^(\S+)\s*([\s\S]*)$/.exec(ctx.args);
-    if (!m) return this.reply(ctx, this.groupHelp());
-    const sub = m[1].toLowerCase(), rest = m[2];
-    if (SUB_PERM[sub] && !await this.allowed(g, SUB_PERM[sub], user)) return this.deny(ctx);
-    const today = this.now(g.id);
-    const fn = { add: this.bdAdd, del: this.bdDel, edit: this.bdEdit, info: this.bdInfo, image_set: this.bdImageSet, setself: this.bdSetself, setchat: this.bdSetchat }[sub];
-    if (!fn) return this.reply(ctx, `Неизвестная подкоманда. Список: <code>/help@${this.username}</code>`);
-    try { await fn.call(this, ctx, rest, today); }
-    catch (e) { if (e instanceof UserError) return this.reply(ctx, `⚠️ ${esc(e.message)}`); throw e; }
+  replyTarget(ctx) {
+    const r = ctx.m.reply_to_message;
+    if (r && r.from && !r.from.is_bot) return { uid: r.from.id, username: r.from.username || null, name: userName(r.from) };
+    return null;
   },
   takeTarget(ctx, rest) {
     const m = /^\s*(@\S+)\s*([\s\S]*)$/.exec(rest);
@@ -140,99 +209,32 @@ const methods = {
     const t = this.replyTarget(ctx); if (t) return [t, rest.trim()];
     throw new UserError('Укажите пользователя: @username (или ответьте командой на его сообщение)');
   },
-  async done(ctx, text) {
-    try { await this.sendCard(ctx, text); }
-    catch (e) { this.log.error('card: ' + (e && e.stack)); await this.reply(ctx, text); }
-  },
-  async sendCard(ctx, caption) {
-    const g = ctx.g; const today = this.now(g.id); let bg = null;
-    if (g.image) { const p = path.join(this.cfg.dataDir, 'groups', g.image); if (fs.existsSync(p)) bg = p; }
-    const png = await bd.renderCard(g.birthdays, `Дни рождения — ${g.title || 'группа'}`, bg, today, this.fonts);
-    await this.sendFile(ctx.chat, 'birthdays.png', png, 'image/png', { caption, photo: true, thread: ctx.thread, replyTo: ctx.m.message_id });
-  },
-  parseDateGreeting(rest, today) {
-    const m = /^\s*(\S+)\s*([\s\S]*)$/.exec(rest);
-    if (!m) throw new UserError('Укажите дату: dd.mm.yyyy или dd.mm');
-    let d, mo, y;
-    try { [d, mo, y] = bd.parseDate(m[1], new Date(Date.UTC(today.year, 0, 1))); } catch (e) { throw new UserError(e.message); }
-    return [d, mo, y, bd.stripQuotes(m[2]) || null];
-  },
-  nickOf(t) { return t.username ? '@' + t.username : t.name; },
-  async bdAdd(ctx, rest, today) {
-    const g = ctx.g; let t; [t, rest] = this.takeTarget(ctx, rest);
-    const [d, mo, y, gr] = this.parseDateGreeting(rest, today);
-    if (bd.findRecord(g, t.uid, t.username)) throw new UserError(`Для ${this.nickOf(t)} уже есть запись — используйте edit.`);
-    g.birthdays.push({ rid: newRid(), uid: t.uid, username: t.username, name: t.name, day: d, month: mo, year: y, greeting: gr });
-    this.store.saveGroup(g.id);
-    const note = t.uid ? '' : '\nЭтого пользователя бот ещё не видел — поздравлю обычным @упоминанием.';
-    await this.done(ctx, `Добавлено: ${esc(bd.displayNick(t))} — ${bd.fmtDate({ day: d, month: mo, year: y })}${note}`);
-  },
-  async bdDel(ctx, rest) {
-    const g = ctx.g; const [t] = this.takeTarget(ctx, rest);
-    const r = bd.findRecord(g, t.uid, t.username);
-    if (!r) throw new UserError('Записи о дне рождения этого пользователя нет.');
-    g.birthdays.splice(g.birthdays.indexOf(r), 1); this.store.saveGroup(g.id);
-    await this.done(ctx, `🗑 Удалено: ${esc(bd.displayNick(r))}`);
-  },
-  async bdEdit(ctx, rest, today) {
-    const g = ctx.g; let t; [t, rest] = this.takeTarget(ctx, rest);
-    const [d, mo, y, gr] = this.parseDateGreeting(rest, today);
-    const r = bd.findRecord(g, t.uid, t.username);
-    if (!r) throw new UserError('Записи о дне рождения этого пользователя нет — используйте add.');
-    Object.assign(r, { day: d, month: mo, year: y }); if (gr) r.greeting = gr;
-    this.store.saveGroup(g.id);
-    await this.done(ctx, `Изменено: ${esc(bd.displayNick(r))} — ${bd.fmtDate(r)}`);
-  },
-  async bdSetself(ctx, rest, today) {
-    const g = ctx.g, u = ctx.user;
-    const [d, mo, y, gr] = this.parseDateGreeting(rest, today);
-    let r = bd.findRecord(g, u.id, u.username);
-    if (!r) { r = { rid: newRid() }; g.birthdays.push(r); }
-    Object.assign(r, { uid: u.id, username: u.username || null, name: userName(u), day: d, month: mo, year: y });
-    if (gr || !('greeting' in r)) r.greeting = gr;
-    this.store.saveGroup(g.id);
-    await this.done(ctx, `Записал вашу дату: ${bd.fmtDate(r)}`);
-  },
-  async bdInfo(ctx, rest, today) {
+  cmdHelp(ctx) { return this.reply(ctx, this.groupHelp(ctx.g)); },
+
+  // ---- /settings
+  async cmdSettings(ctx) {
     const g = ctx.g;
-    if (!rest.trim()) return this.done(ctx, `Дни рождения: ${g.birthdays.length}`);
-    const [t] = this.takeTarget(ctx, rest);
-    const r = bd.findRecord(g, t.uid, t.username);
-    if (!r) throw new UserError('Записи о дне рождения этого пользователя нет.');
-    const na = bd.nextAge(r, today);
-    await this.done(ctx, `<b>${esc(bd.displayNick(r))}</b>\nДата: ${bd.fmtDate(r)}${na ? ` (исполнится ${na})` : ''}\nПоздравление: ${esc(r.greeting || this.cfg.default_greeting)}`);
-  },
-  async bdImageSet(ctx) {
-    const g = ctx.g, m = ctx.m;
-    const src = (m.photo || m.document) ? m : (m.reply_to_message || {});
-    let fid = null;
-    if (src.photo) fid = src.photo[src.photo.length - 1].file_id;
-    else if (((src.document || {}).mime_type || '').startsWith('image/')) fid = src.document.file_id;
-    if (!fid) throw new UserError('Приложите картинку к команде или ответьте командой на сообщение с картинкой.');
-    const info = await this.api.call('getFile', { file_id: fid });
-    const data = await this.api.download(info.file_path);
-    const ext = (info.file_path.includes('.') ? info.file_path.split('.').pop() : 'jpg').toLowerCase().slice(0, 4);
-    const name = `${g.id}_bg_${Math.floor(Date.now() / 1000)}.${ext}`;
-    const old = g.image;
-    fs.writeFileSync(path.join(this.cfg.dataDir, 'groups', name), data);
-    g.image = name; this.store.saveGroup(g.id);
-    if (old) { try { fs.unlinkSync(path.join(this.cfg.dataDir, 'groups', old)); } catch {} }
-    await this.done(ctx, '🖼 Фон обновлён.');
-  },
-  async bdSetchat(ctx, rest) {
-    const g = ctx.g; const arg = rest.trim(); let target;
-    if (arg) {
-      if (!/^-?\d+$/.test(arg)) throw new UserError('Укажите числовой id чата или выполните команду в нужном чате/теме.');
-      try { await this.api.call('getChat', { chat_id: parseInt(arg, 10) }); } catch (e) { if (e instanceof TgApiError) throw new UserError('Не вижу такой чат — добавьте туда бота.'); throw e; }
-      target = { chat_id: parseInt(arg, 10), thread_id: null };
-    } else target = { chat_id: ctx.chat, thread_id: ctx.thread === undefined ? null : ctx.thread };
-    g.congrats = target; this.store.saveGroup(g.id);
-    await this.done(ctx, `📍 Поздравления будут приходить сюда: чат <code>${target.chat_id}</code>${target.thread_id ? `, тема ${target.thread_id}` : ''}`);
+    const toks = ctx.args.replace(/,/g, ' ').split(/\s+/).filter(Boolean); const low = toks.map(t => t.toLowerCase());
+    const ai = low.findIndex(t => ON_WORDS.includes(t) || OFF_WORDS.includes(t));
+    if (!toks.length || low[0] === 'list' || ai < 0) {
+      const lines = this.features.map(f => `${this.featureEnabled(g, f.name) ? '🟢' : '⚪'} <code>${f.name}</code> — ${esc(f.title)}`);
+      return this.reply(ctx, `⚙️ <b>Настройки группы</b>\n${lines.join('\n')}\n\nИзменить (владелец и @${this.cfg.developer_usernames[0]}): <code>/settings@${this.username} birthdays,ping off</code> или <code>on</code>`);
+    }
+    if (!await this.allowed(g, 'edit_settings', ctx.user)) return this.deny(ctx);
+    const names = low.slice(0, ai), on = ON_WORDS.includes(low[ai]);
+    const bad = names.filter(n => !this.featureByName.has(n));
+    if (!names.length || bad.length) return this.reply(ctx, `Неизвестные функции: ${esc(bad.join(', ') || '—')}\nДоступны: ${[...this.featureByName.keys()].join(', ')}`);
+    g.settings = g.settings || {}; g.settings.features = g.settings.features || {};
+    const was = {}; for (const n of names) was[n] = this.featureEnabled(g, n);
+    for (const n of names) g.settings.features[n] = on;
+    this.store.saveGroup(g.id);
+    for (const n of names) if (was[n] !== on) { try { const f = this.featureByName.get(n); if (on) f.onEnable(g); else f.onDisable(g); } catch (e) { this.log.error(`feature ${n}.onEnable/onDisable: ${e && e.stack}`); } }
+    await this.reply(ctx, `✅ ${on ? 'Включено' : 'Отключено'}: ${names.join(', ')}`);
   },
 
   // ---- /perms
   async cmdPerms(ctx) {
-    const g = ctx.g;
+    const g = ctx.g; const PERMS = this.permDefaults();
     if (!await this.allowed(g, 'edit_perms', ctx.user)) return this.deny(ctx);
     const toks = ctx.args.replace(/,/g, ' ').split(/\s+/).filter(Boolean);
     const who = e => (e.username ? '@' + e.username : String(e.uid));
@@ -265,7 +267,7 @@ const methods = {
       }
     }
     this.store.saveGroup(g.id);
-    await this.reply(ctx, `Права обновлены: ${names.join(', ')} — ${action} ${who2.join(' ')}`);
+    await this.reply(ctx, `✅ Права обновлены: ${names.join(', ')} — ${action} ${who2.join(' ')}`);
   },
 
   // ---- /debug
@@ -273,44 +275,27 @@ const methods = {
     const g = ctx.g;
     if (!await this.privileged(ctx.chat, ctx.user)) return this.deny(ctx);
     const m = /^(\S*)\s*([\s\S]*)$/.exec(ctx.args); const sub = m[1].toLowerCase(), rest = m[2].trim();
-    if (sub === 'congrats') {
-      const now = this.now(g.id); let recs;
-      if (rest.toLowerCase() === 'all') recs = [...g.birthdays];
-      else if (rest) {
-        let d, mo; try { [d, mo] = bd.parseDate(rest, new Date(Date.UTC(now.year, 0, 1))); } catch (e) { return this.reply(ctx, `⚠️ ${esc(e.message)}`); }
-        recs = g.birthdays.filter(r => r.day === d && r.month === mo);
-      } else recs = bd.dueOn(g.birthdays, now);
-      const n = await this.sendCongrats(g, recs, now);
-      return this.reply(ctx, `🧪 Отправлено поздравлений: ${n} (куда: ${JSON.stringify(g.congrats || 'эта группа')})`);
-    }
     if (sub === 'time') {
       if (rest === '' || rest.toLowerCase() === 'reset') {
-        this.vclock.delete(g.id); this.vsent.delete(g.id); const n = this.now(g.id);
-        return this.reply(ctx, `Виртуальные часы сброшены. Сейчас: ${n.year}-${String(n.month).padStart(2, '0')}-${String(n.day).padStart(2, '0')} ${String(n.hour).padStart(2, '0')}:${String(n.minute).padStart(2, '0')}`);
+        this.vclock.delete(g.id); await this.notifyClock(g); const n = this.now(g.id);
+        return this.reply(ctx, `🕒 Виртуальные часы сброшены. Сейчас: ${n.year}-${String(n.month).padStart(2, '0')}-${String(n.day).padStart(2, '0')} ${String(n.hour).padStart(2, '0')}:${String(n.minute).padStart(2, '0')}`);
       }
       const mt = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2})$/.exec(rest);
       if (!mt) return this.reply(ctx, 'Формат: <code>/debug time 2026-12-31 08:59</code> или <code>reset</code>');
       this.vclock.set(g.id, this.localToEpoch(+mt[1], +mt[2], +mt[3], +mt[4], +mt[5]) - Date.now());
-      this.vsent.set(g.id, new Set());
-      return this.reply(ctx, `Виртуальное время для этой группы: ${rest} (идёт вперёд в реальном темпе; повторные поздравления не помечаются в конфиге)`);
+      await this.notifyClock(g);
+      return this.reply(ctx, `🕒 Виртуальное время для этой группы: ${rest} (идёт вперёд в реальном темпе; повторные поздравления не помечаются в конфиге)`);
     }
     if (sub === 'members') {
       const lines = Object.entries(g.members).map(([sid, mm]) => `${sid} — ${esc((mm.u ? '@' + mm.u + ' ' : '') + mm.n)}`);
-      return this.reply(ctx, `Известно участников: ${lines.length}\n${lines.slice(0, 60).join('\n')}`);
+      return this.reply(ctx, `👥 Известно участников: ${lines.length}\n${lines.slice(0, 60).join('\n')}`);
     }
     if (sub === 'dump') { await this.sendFile(ctx.chat, `group_${g.id}.json`, Buffer.from(JSON.stringify(g, null, 1), 'utf8'), 'application/json', { thread: ctx.thread }); return; }
-    return this.reply(ctx, '<code>congrats [dd.mm|all]</code>, <code>time YYYY-MM-DD HH:MM|reset</code>, <code>members</code>, <code>dump</code>');
+    for (const f of this.features) if (this.featureEnabled(g, f.name) && await f.debug(sub, rest, ctx)) return;
+    return this.reply(ctx, '🧪 ' + this.debugHelpItems().join(', '));
   },
 
-  async sendCongrats(g, recs, d) {
-    const tgt = g.congrats || { chat_id: g.id, thread_id: null }; let sent = 0;
-    for (const r of recs) {
-      try { await this.send(tgt.chat_id, bd.renderGreeting(r, d, this.cfg), undefined, { thread: tgt.thread_id || undefined }); sent++; }
-      catch (e) { if (!(e instanceof TgApiError)) throw e; this.log.warn(`Поздравление не отправлено (${g.id}): ${e.message}`); }
-      await sleep(1000);
-    }
-    return sent;
-  },
+  // ---- планировщик
   async schedulerLoop() {
     while (!this.stopped) {
       await sleep(this.cfg.scheduler_interval_sec * 1000);
@@ -320,35 +305,13 @@ const methods = {
   async tick() {
     for (const gid of this.store.groupIds()) {
       const g = this.store.group(gid);
-      if (!g.active || !g.birthdays.length) continue;
-      const now = this.now(gid);
-      if (now.hour * 60 + now.minute < this.cfg.birthday_hour * 60 + this.cfg.birthday_minute) continue;
-      const dkey = `${now.year}-${String(now.month).padStart(2, '0')}-${String(now.day).padStart(2, '0')}`;
-      const virtual = this.vclock.has(gid);
-      if (virtual && !this.vsent.has(gid)) this.vsent.set(gid, new Set());
-      const done = virtual ? this.vsent.get(gid) : new Set(g.sent[dkey] || []);
-      for (const r of bd.dueOn(g.birthdays, now)) {
-        if (done.has(virtual ? dkey + r.rid : r.rid)) continue;
-        try { await this.sendOne(g, r, now); } catch (e) { if (e instanceof TgNetworkError) break; throw e; }
-        if (virtual) done.add(dkey + r.rid);
-        else {
-          (g.sent[dkey] = g.sent[dkey] || []).push(r.rid);
-          for (const k of Object.keys(g.sent).sort().slice(0, -5)) delete g.sent[k];
-          this.store.saveGroup(gid);
-        }
+      if (!g.active) continue;
+      for (const f of this.features) {
+        if (!this.featureEnabled(g, f.name)) continue;
+        try { await f.tick(g); } catch (e) { this.log.error(`feature ${f.name}.tick: ${e && e.stack}`); }
       }
     }
   },
-  async sendOne(g, r, d) {
-    const tgt = g.congrats || { chat_id: g.id, thread_id: null };
-    try { await this.send(tgt.chat_id, bd.renderGreeting(r, d, this.cfg), undefined, { thread: tgt.thread_id || undefined }); }
-    catch (e) {
-      if (!(e instanceof TgApiError)) throw e;
-      this.log.warn(`Поздравление ${g.id} не отправлено: ${e.message}`);
-      if (e.code === 403) { g.active = false; this.store.saveGroup(g.id); }
-    }
-    await sleep(1000);
-  },
 };
 
-module.exports = { methods, PERMS };
+module.exports = { methods };

@@ -1,4 +1,6 @@
 'use strict';
+// Клиент Telegram Bot API без зависимостей. SOCKS5 (RFC 1928/1929) написан вручную,
+// имя хоста отдаётся прокси (socks5h), так что локальный DNS не нужен.
 const net = require('net');
 const tls = require('tls');
 const http = require('http');
@@ -25,6 +27,7 @@ function parseProxy(url) {
 const REPLIES = { 1: 'general failure', 2: 'not allowed by ruleset', 3: 'network unreachable', 4: 'host unreachable',
   5: 'connection refused', 6: 'TTL expired', 7: 'command not supported', 8: 'address type not supported' };
 
+// читатель нужного числа байт из сокета
 function reader(sock) {
   let buf = Buffer.alloc(0), waiter = null, err = null;
   const wake = () => { if (waiter) { const w = waiter; waiter = null; w(); } };

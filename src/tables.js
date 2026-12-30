@@ -1,4 +1,5 @@
 'use strict';
+// Таблицы артефактов
 const fs = require('fs');
 
 const FE0F = /\ufe0f/g;
@@ -171,6 +172,7 @@ function renderTable(name, fmt, items, cat) {
 
 function toCsvText(items, cat) { return '\ufeff' + csvLines(items, cat).join('\r\n') + '\r\n'; }
 
+// минимальный CSV-парсер с разделителем ';' и кавычками
 function parseCsv(text) {
   text = text.replace(/^\ufeff/, '');
   const rows = []; let row = [], cur = '', q = false;

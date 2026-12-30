@@ -1,4 +1,5 @@
 'use strict';
+// JSON-хранилище. Файлы: users/<uid>.json, groups/<id>.json, settings.json.
 const fs = require('fs');
 const path = require('path');
 
@@ -41,6 +42,7 @@ class Store {
     this.cache.set(path.join(this.dir, 'groups', `${newId}.json`), g);
     this._save(path.join(this.dir, 'groups', `${newId}.json`), g);
     try { fs.unlinkSync(path.join(this.dir, 'groups', `${oldId}.json`)); } catch {}
+    try { fs.renameSync(path.join(this.dir, 'groups', String(oldId)), path.join(this.dir, 'groups', String(newId))); } catch {}
   }
 }
 

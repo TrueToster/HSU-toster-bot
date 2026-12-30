@@ -1,4 +1,5 @@
 'use strict';
+// Бот: личные сообщения (счётчик артефактов, админка). Группы — в groups.js
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -7,7 +8,12 @@ const { TelegramAPI, TgApiError, TgNetworkError } = require('./tg');
 const { Store } = require('./store');
 const T = require('./tables');
 const { ModelRunner, ModelError } = require('./models');
-const { GROUP_HELP, DEV_TEXT, EDIT_HELP, fmt } = require('./texts');
+const { DEV_TEXT, EDIT_HELP, fmt } = require('./texts');
+const { loadFeatures } = require('./features');
+const { installBundle } = require('./providers');
+const { GitSync } = require('./gitsync');
+const { Secrets } = require('./secrets');
+const { DataService } = require('./datasvc');
 const groups = require('./groups');
 
 const esc = T.esc;
@@ -30,22 +36,51 @@ class Bot {
     this.parserOn = !!cfg.artifact_parser_enabled;
     this.runner = this.parserOn ? new ModelRunner(cfg, this.store) : null;
     this.state = new Map(); this.admins = new Map();
-    this.vclock = new Map(); this.vsent = new Map(); this.creators = new Map();
+    this.vclock = new Map(); this.creators = new Map();
     this.tmp = path.join(cfg.dataDir, 'tmp'); this.fonts = cfg.path('assets/fonts');
     this.queues = new Map(); this.username = cfg.bot_username; this.stopped = false; this.log = log;
+    this.secrets = new Secrets(cfg.dataRoot); this.gitsync = new GitSync(this);
+    this.tokenWait = new Map();     // uid -> { gid, repoId, until }: ждём токен git в личке
+    this.inputWait = new Map();     // 'chat:uid' -> { fn, until }: ждём следующее сообщение пользователя в группе (мастера)
+    installBundle(this); this.data = new DataService(this);
+    this.features = loadFeatures(this);
+    this.featureByName = new Map(this.features.map(f => [f.name, f]));
+    this.featureByCmd = new Map(this.features.flatMap(f => f.commands.map(c => [c, f])));
     this.tz = cfg.timezone;
     try { new Intl.DateTimeFormat('en-US', { timeZone: this.tz }); }
     catch { this.tz = null; log.warn(`Часовой пояс ${cfg.timezone} недоступен, использую UTC${cfg.utc_offset_minutes >= 0 ? '+' : ''}${cfg.utc_offset_minutes} мин`); }
   }
 
   // ---------------------------------------------------------------- API
-  async send(chat, text, markup, { thread, replyTo, silentFail } = {}) {
+  // Telegram не принимает сообщения длиннее 4096 символов: длинный текст режем по строкам (теги в строках сбалансированы), кнопки — на последнем куске
+  splitText(text, max = 3900) {
+    if (text.length <= max) return [text];
+    const out = []; let cur = '';
+    for (let line of text.split('\n')) {
+      while (line.length > max) { if (cur) { out.push(cur); cur = ''; } out.push(line.slice(0, max)); line = line.slice(max); }
+      if (cur.length + line.length + 1 > max) { out.push(cur); cur = line; } else cur = cur ? cur + '\n' + line : line;
+    }
+    if (cur) out.push(cur); return out;
+  }
+  async send(chat, text, markup, opts = {}) {
+    const parts = this.splitText(String(text));
+    if (parts.length === 1) return this.send1(chat, text, markup, opts);
+    let r = null;
+    for (let i = 0; i < parts.length; i++) r = await this.send1(chat, parts[i], i === parts.length - 1 ? markup : undefined, i === 0 ? opts : { ...opts, replyTo: undefined });
+    return r;
+  }
+  async send1(chat, text, markup, { thread, replyTo, silentFail } = {}) {
     const p = { chat_id: chat, text, parse_mode: 'HTML', reply_markup: markup, message_thread_id: thread, disable_web_page_preview: true };
     if (replyTo) p.reply_parameters = { message_id: replyTo, allow_sending_without_reply: true };
     try { return await this.api.call('sendMessage', p); }
     catch (e) { if (silentFail && e instanceof TgApiError) { log.warn('sendMessage:', e.message); return null; } throw e; }
   }
   async edit(chat, mid, text, markup) {
+    const parts = this.splitText(String(text));
+    if (parts.length > 1) { await this.edit1(chat, mid, parts[0], undefined); let r = null; for (let i = 1; i < parts.length; i++) r = await this.send1(chat, parts[i], i === parts.length - 1 ? markup : undefined, { silentFail: true }); return r; }
+    return this.edit1(chat, mid, text, markup);
+  }
+  async edit1(chat, mid, text, markup) {
     try { return await this.api.call('editMessageText', { chat_id: chat, message_id: mid, text, parse_mode: 'HTML', reply_markup: markup, disable_web_page_preview: true }); }
     catch (e) { if (e instanceof TgApiError) { if (e.description.includes('not modified')) return null; return this.send(chat, text, markup); } throw e; }
   }
@@ -99,7 +134,7 @@ class Bot {
       for (const u of ups) { offset = u.update_id + 1; this.submit(this.routeKey(u), () => this.handleUpdate(u)); }
     }
   }
-
+  // обновления одного чата — строго по порядку, разных чатов — параллельно
   submit(key, fn) {
     const q = this.queues.get(key);
     if (q) { q.push(fn); return; }
@@ -126,11 +161,12 @@ class Bot {
     try { return await (m.chat.type === 'private' ? this.onPrivate(m) : this.onGroup(m)); }
     catch (e) {
       log.error('Ошибка в обработчике:\n' + (e && e.stack || e));
-      await this.send(m.chat.id, 'Что-то пошло не так, попробуйте ещё раз.', undefined, { silentFail: true, thread: m.is_topic_message ? m.message_thread_id : undefined }).catch(() => {});
+      await this.send(m.chat.id, '⚠️ Что-то пошло не так, попробуйте ещё раз.', undefined, { silentFail: true, thread: m.is_topic_message ? m.message_thread_id : undefined }).catch(() => {});
     }
   }
 
-  // ---------------------------------------------------------------- лс
+  // ---------------------------------------------------------------- личка
+  // Предупреждает (не падает), если раздел включён, а модели/зависимости не готовы
   checkParser() {
     const problems = [];
     for (const [name, mc] of Object.entries(this.cfg.models)) if (!fs.existsSync(this.cfg.path(mc.script))) problems.push(`нет скрипта модели ${name}: ${this.cfg.path(mc.script)}`);
@@ -148,16 +184,16 @@ class Bot {
   }
 
   mainMenu(chat, mid) {
-    const rows = this.parserOn ? [[['Счетчик артефактов', 'm:counter']]] : [];
-    rows.push([['❓ Помощь при добавлении в группу', 'm:help']], [['Администрирование', 'm:admin']], [['Разработчик', 'm:dev']]);
-    return this.screen(chat, mid, 'Выберите функцию:', kb(...rows));
+    const rows = this.parserOn ? [[['🧮 Счетчик артефактов', 'm:counter']]] : [];
+    rows.push([['❓ Помощь при добавлении в группу', 'm:help']], [['🔐 Администрирование', 'm:admin']], [['👨‍💻 Разработчик', 'm:dev']]);
+    return this.screen(chat, mid, '👋 <b>Привет!</b> Выберите функцию:', kb(...rows));
   }
   counterMenu(uid, chat, mid) {
     const u = this.store.user(uid);
     return this.screen(chat, mid,
       `🧮 <b>Счетчик артефактов</b>\n\nМодель: <b>${esc(u.model || 'не выбрана')}</b>\nDebug: <b>${u.debug ? 'вкл' : 'выкл'}</b>\nТаблиц: ${u.tables.length}/${this.cfg.max_tables_per_user}`,
-      kb([[`Debug: ${u.debug ? 'вкл' : 'выкл'}`, 'c:debug']], [[`Выбор модели (${u.model || 'не выбрана'})`, 'c:model']],
-         [['Создать новую таблицу', 'c:new']], [['Мои таблицы', 'c:tables']], [['⬅️ Назад', 'm:main']]));
+      kb([[`🐞 Debug: ${u.debug ? 'вкл ✅' : 'выкл ⬜'}`, 'c:debug']], [[`🤖 Выбор модели (${u.model || 'не выбрана'})`, 'c:model']],
+         [['➕ Создать новую таблицу', 'c:new']], [['📂 Мои таблицы', 'c:tables']], [['⬅️ Назад', 'm:main']]));
   }
   resetState(uid) { const st = this.state.get(uid); this.state.delete(uid); if (st && st.dir) rmrf(st.dir); }
 
@@ -166,8 +202,9 @@ class Bot {
     if (text.startsWith('/')) {
       const cmd = text.split(/\s+/)[0].slice(1).split('@')[0].toLowerCase();
       if (cmd === 'start' || cmd === 'menu') { this.resetState(uid); return this.mainMenu(chat); }
-      if (cmd === 'cancel') { this.resetState(uid); return this.send(chat, 'Отменено.', kb([['🏠 Меню', 'm:main']])); }
+      if (cmd === 'cancel') { this.resetState(uid); this.tokenWait.delete(uid); return this.send(chat, 'Отменено.', kb([['🏠 Меню', 'm:main']])); }
     }
+    if (this.tokenWait.has(uid) && !text.startsWith('/')) { const r = await this.data.takeToken(m.from, chat, m, text); if (r) return this.send(chat, r); }
     const st = this.state.get(uid);
     if (!st) return this.send(chat, 'Нажмите /start, чтобы открыть меню.');
     const mode = st.mode;
@@ -177,12 +214,12 @@ class Bot {
       try { await this.api.call('deleteMessage', { chat_id: chat, message_id: m.message_id }); } catch {}
       this.state.delete(uid);
       if (text === this.cfg.admin_password) { this.admins.set(uid, Date.now() + ADMIN_TTL); return this.adminMenu(chat); }
-      return this.send(chat, '❌ Неверный пароль.', kb([['Меню', 'm:main']]));
+      return this.send(chat, '❌ Неверный пароль.', kb([['🏠 Меню', 'm:main']]));
     }
     if (mode === 'new_name') {
       if (!text || [...text].length > 40) return this.send(chat, 'Название должно быть от 1 до 40 символов. Введите ещё раз:');
       st.name = text; st.mode = 'new_fmt';
-      return this.send(chat, 'Выберите формат таблицы:', kb([['Таблица', 'c:fmt:table'], ['Список', 'c:fmt:list'], ['CSV', 'c:fmt:csv']], [['✖️ Отмена', 'c:cancel']]));
+      return this.send(chat, 'Выберите формат таблицы:', kb([['📋 Таблица', 'c:fmt:table'], ['📝 Список', 'c:fmt:list'], ['📄 CSV', 'c:fmt:csv']], [['✖️ Отмена', 'c:cancel']]));
     }
     if (mode === 'new_upload' || mode === 'edit') {
       if (m.photo || ((m.document || {}).mime_type || '').startsWith('image/')) return this.takeScreenshot(uid, chat, m, st);
@@ -193,7 +230,7 @@ class Bot {
 
   async onCallback(cq) {
     const uid = cq.from.id, chat = cq.message.chat.id, mid = cq.message.message_id;
-    if (cq.message.chat.type !== 'private') return;
+    if (cq.message.chat.type !== 'private') return this.groupCallback(cq);
     let alert;
     try { alert = await this.dispatchCb(uid, chat, mid, cq.data || ''); }
     catch (e) { log.error(`callback ${cq.data}: ${e && e.stack}`); alert = 'Внутренняя ошибка'; }
@@ -213,19 +250,19 @@ class Bot {
       this.resetState(uid);
       if (this.isAdmin(uid)) return this.adminMenu(chat, mid);
       this.state.set(uid, { mode: 'admin_pw' });
-      return this.screen(chat, mid, 'Введите пароль администратора:', kb([['Отмена', 'm:main']]));
+      return this.screen(chat, mid, '🔐 Введите пароль администратора:', kb([['✖️ Отмена', 'm:main']]));
     }
     if (d === 'c:debug') { u.debug = !u.debug; this.store.saveUser(uid); return this.counterMenu(uid, chat, mid); }
     if (d === 'c:model') {
       const rows = this.runner.names().map(n => [[`${u.model === n ? '✅ ' : ''}${n}`, 'c:setmodel:' + n]]).flat(0).map(r => r);
-      return this.screen(chat, mid, 'Выберите модель распознавания (автоматически она не выбирается):', kb(...rows, [['⬅Назад', 'm:counter']]));
+      return this.screen(chat, mid, '🤖 Выберите модель распознавания (автоматически она не выбирается):', kb(...rows, [['⬅️ Назад', 'm:counter']]));
     }
     if (p[0] === 'c' && p[1] === 'setmodel') { if (this.runner.names().includes(p[2])) { u.model = p[2]; this.store.saveUser(uid); } return this.counterMenu(uid, chat, mid); }
     if (d === 'c:new') {
       if (u.tables.length >= this.cfg.max_tables_per_user) return `Лимит: ${this.cfg.max_tables_per_user} таблицы на пользователя. Удалите одну из существующих.`;
       if (!u.model) return 'Сначала выберите модель (ap-v1 или ap-v2).';
       this.resetState(uid); this.state.set(uid, { mode: 'new_name' });
-      return this.screen(chat, mid, 'Введите название новой таблицы:', kb([['Отмена', 'c:cancel']]));
+      return this.screen(chat, mid, 'Введите название новой таблицы:', kb([['✖️ Отмена', 'c:cancel']]));
     }
     if (d === 'c:cancel') { this.resetState(uid); return this.counterMenu(uid, chat, mid); }
     if (p[0] === 'c' && p[1] === 'fmt') {
@@ -233,13 +270,13 @@ class Bot {
       if (!st || st.mode !== 'new_fmt') return this.expired(chat, mid);
       Object.assign(st, { fmt: p[2], mode: 'new_upload', files: [], dir: path.join(this.tmp, `${uid}-${rid(6)}`) });
       fs.mkdirSync(st.dir, { recursive: true });
-      return this.screen(chat, mid, 'Пришлите скриншоты (лучше <b>файлами</b>, без сжатия). Когда закончите — «Завершить».', kb([['Завершить', 'c:done']], [['Отмена', 'c:cancel']]));
+      return this.screen(chat, mid, 'Пришлите скриншоты (лучше <b>файлами</b>, без сжатия). Когда закончите — «Завершить».', kb([['✅ Завершить', 'c:done']], [['✖️ Отмена', 'c:cancel']]));
     }
     if (d === 'c:done') { const st = this.state.get(uid); if (!st || st.mode !== 'new_upload') return this.expired(chat, mid); return this.finishNew(uid, chat, st); }
     if (d === 'c:tables') {
-      if (!u.tables.length) return this.screen(chat, mid, 'У вас пока нет таблиц.', kb([['Назад', 'm:counter']]));
+      if (!u.tables.length) return this.screen(chat, mid, 'У вас пока нет таблиц.', kb([['⬅️ Назад', 'm:counter']]));
       const rows = u.tables.map(t => [[`${t.name} (${t.format}, ${t.items.reduce((a, i) => a + i.count, 0)} шт.)`, 't:open:' + t.id]]).flat(0);
-      return this.screen(chat, mid, 'Ваши таблицы:', kb(...rows, [['Назад', 'm:counter']]));
+      return this.screen(chat, mid, '📂 Ваши таблицы:', kb(...rows, [['⬅️ Назад', 'm:counter']]));
     }
     if (p[0] === 't') {
       const t = u.tables.find(x => x.id === p[2]); if (!t) return 'Таблица не найдена';
@@ -281,7 +318,7 @@ class Bot {
       if (p[1] === 'groups') {
         const ids = this.store.groupIds().filter(g => this.store.group(g).active);
         const lines = ids.map(g => { const gg = this.store.group(g); return `• ${esc(gg.title || '?')}${gg.username ? ' @' + esc(gg.username) : ''} <code>${g}</code>`; });
-        return this.screen(chat, mid, `👥 <b>Активные группы</b> (${ids.length})\n\n${lines.join('\n') || 'Бот пока не состоит ни в одной группе.'}`, kb([['Назад', 'a:menu']]));
+        return this.screen(chat, mid, `👥 <b>Активные группы</b> (${ids.length})\n\n${lines.join('\n') || 'Бот пока не состоит ни в одной группе.'}`, kb([['⬅️ Назад', 'a:menu']]));
       }
       if (p[1] === 'exit') { this.admins.delete(uid); this.state.delete(uid); return this.mainMenu(chat, mid); }
     }
@@ -289,8 +326,8 @@ class Bot {
   expired(chat, mid) { return this.screen(chat, mid, 'Сессия сброшена (например, после перезапуска бота).', kb([['🏠 Меню', 'm:main']])); }
   isAdmin(uid) { return (this.admins.get(uid) || 0) > Date.now(); }
   adminMenu(chat, mid) {
-    const rows = this.parserOn ? [[['Харвест иконок', 'a:harv']]] : [];
-    return this.screen(chat, mid, '<b>Администрирование</b>', kb(...rows, [['Активные группы', 'a:groups']], [['Выйти из адм', 'a:exit'], ['Меню', 'm:main']]));
+    const rows = this.parserOn ? [[['🌾 Харвест иконок', 'a:harv']]] : [];
+    return this.screen(chat, mid, '🔐 <b>Администрирование</b>', kb(...rows, [['👥 Активные группы', 'a:groups']], [['🚪 Выйти из админки', 'a:exit'], ['⬅️ Меню', 'm:main']]));
   }
   harvestScreen(chat, mid, sel) {
     const cur = this.store.settings().harvest || {}; const rows = [], lines = [];
@@ -299,11 +336,8 @@ class Bot {
       lines.push(`${cur[n] ? '🟢' : '⚪'} ${n} — ${sup ? (cur[n] ? 'включён' : 'выключен') : 'не поддерживается моделью'}`);
       rows.push([[`${sel.has(n) ? '☑️' : '☐'} ${n}`, 'a:tog:' + n]]);
     }
-    return this.screen(chat, mid, `<b>Харвест</b> (сохранение неопознанных иконок модулей) — действует для ВСЕХ пользователей.\n\n${lines.join('\n')}\n\nОтметьте модели и примените:`,
-      kb(...rows.flat(0), [['Включить для отмеченных', 'a:on'], ['Выключить для отмеченных', 'a:off']], [['⬅️ Назад', 'a:menu']]));
-  }
-  groupHelp() {
-    return fmt(GROUP_HELP, { bot: this.username, per: this.cfg.ping_per_message, dev: this.cfg.developer_usernames[0], greet: esc(this.cfg.default_greeting), perms: Object.keys(groups.PERMS).map(p => `<code>${p}</code>`).join(', ') });
+    return this.screen(chat, mid, `🌾 <b>Харвест</b> (сохранение неопознанных иконок модулей) — действует для ВСЕХ пользователей.\n\n${lines.join('\n')}\n\nОтметьте модели и примените:`,
+      kb(...rows.flat(0), [['✅ Включить для отмеченных', 'a:on'], ['⛔ Выключить для отмеченных', 'a:off']], [['⬅️ Назад', 'a:menu']]));
   }
 
   // ---------------------------------------------------------------- таблицы
@@ -311,7 +345,7 @@ class Bot {
     const parts = T.renderTable(t.name, t.format, t.items, this.cat);
     for (let i = 0; i < parts.length; i++) {
       const last = i === parts.length - 1; let markup;
-      if (last && !editSt) markup = kb([['Редактировать', 't:edit:' + t.id], ['CSV-файл', 't:csv:' + t.id]], [['Удалить', 't:del:' + t.id], ['К таблицам', 'c:tables']]);
+      if (last && !editSt) markup = kb([['✏️ Редактировать', 't:edit:' + t.id], ['📎 CSV-файл', 't:csv:' + t.id]], [['🗑 Удалить', 't:del:' + t.id], ['⬅️ К таблицам', 'c:tables']]);
       else if (last) markup = this.editKb(editSt);
       await this.send(chat, parts[i], markup);
     }
@@ -326,10 +360,10 @@ class Bot {
     return fmt(EDIT_HELP, {
       name: esc(t.name), colors: this.cat.types.map(x => `${x.emoji}=${x.name}`).join(' '),
       modules: this.cat.types.map(x => `${x.emoji}: ${x.modules.map((m, i) => `${i + 1} ${m}`).join(', ')}`).join('; '),
-      mode: st.sign > 0 ? 'добавлять' : 'убавлять', verb: st.sign > 0 ? 'добавлено' : 'убрано' });
+      mode: st.sign > 0 ? '➕ добавлять' : '➖ убавлять', verb: st.sign > 0 ? 'добавлено' : 'убрано' });
   }
   editKb(st) {
-    return kb([[`Скриншоты: ${st.sign > 0 ? 'добавлять' : 'убавлять'} (сменить)`, 'e:mode']], [[`Применить скриншоты (${(st.files || []).length})`, 'e:apply']], [['Выйти из режима редактирования', 'e:exit']]);
+    return kb([[`Скриншоты: ${st.sign > 0 ? '➕ добавлять' : '➖ убавлять'} (сменить)`, 'e:mode']], [[`✅ Применить скриншоты (${(st.files || []).length})`, 'e:apply']], [['🚪 Выйти из режима редактирования', 'e:exit']]);
   }
   currentTable(uid, st) { return this.store.user(uid).tables.find(x => x.id === st.tid); }
   async editText(uid, chat, st, text) {
@@ -349,8 +383,8 @@ class Bot {
     const name = String(st.files.length + 1).padStart(3, '0') + ext;
     fs.writeFileSync(path.join(st.dir, name), data); st.files.push(name);
     const n = st.files.length;
-    if (st.mode === 'new_upload') return this.send(chat, `Принято: ${n}. Ещё или «Завершить».`, kb([['Завершить', 'c:done']], [['Отмена', 'c:cancel']]));
-    return this.send(chat, `Принято: ${n}. Нажмите «Применить скриншоты», когда все загружены.`, this.editKb(st));
+    if (st.mode === 'new_upload') return this.send(chat, `📥 Принято: ${n}. Ещё или «Завершить».`, kb([['✅ Завершить', 'c:done']], [['✖️ Отмена', 'c:cancel']]));
+    return this.send(chat, `📥 Принято: ${n}. Нажмите «Применить скриншоты», когда все загружены.`, this.editKb(st));
   }
 
   async processShots(uid, chat, st) {
@@ -359,7 +393,7 @@ class Bot {
     try {
       const [csvPath, dbg] = await this.runner.run(u.model, st.dir, work, u.debug);
       const res = T.itemsFromModelCsv(csvPath, this.cat);
-      for (const inc of res[1]) { 
+      for (const inc of res[1]) { // скрин держим в памяти, чтобы показать при дополнении
         try { inc.data = fs.readFileSync(path.join(st.dir, inc.file)); } catch { inc.data = null; }
       }
       for (const f of dbg) {
@@ -371,11 +405,12 @@ class Bot {
   }
   resultReport(items, incomplete, warns) {
     const lines = [`Найдено артефактов: <b>${items.reduce((a, i) => a + i.count, 0)}</b>`];
-    if (incomplete.length) { lines.push(`\nНеполных: ${incomplete.length} — ниже предложу дополнить.`); lines.push(...incomplete.slice(0, 15).map(i => `  • ${esc(i.file)} — ${esc(i.reason)}`)); }
-    if (warns.length) { lines.push('\nПроверьте вручную:'); lines.push(...warns.slice(0, 15).map(([f, w]) => `  • ${esc(f)} — ${esc(w)}`)); }
+    if (incomplete.length) { lines.push(`\n✍️ Неполных: ${incomplete.length} — ниже предложу дополнить.`); lines.push(...incomplete.slice(0, 15).map(i => `  • ${esc(i.file)} — ${esc(i.reason)}`)); }
+    if (warns.length) { lines.push('\n⚠️ Проверьте вручную:'); lines.push(...warns.slice(0, 15).map(([f, w]) => `  • ${esc(f)} — ${esc(w)}`)); }
     return lines.join('\n');
   }
 
+  // ---- дополнение неполных артефактов
   pendingKb(st) { return kb([['⏭ Пропустить', 'p:skip'], [`⏭ Пропустить все (${st.pending.length})`, 'p:all']]); }
   async promptPending(chat, st) {
     const inc = st.pending[0]; const total = st.pending_total || st.pending.length;
@@ -401,8 +436,8 @@ class Bot {
     st.pending.shift();
     if (st.pending.length) return this.promptPending(chat, st);
     delete st.pending;
-    if (st.mode === 'pending') { this.resetState(uid); await this.send(chat, 'Готово.'); await this.showTable(chat, t); }
-    else { await this.send(chat, 'Все неполные артефакты обработаны.'); await this.showTable(chat, t, st); }
+    if (st.mode === 'pending') { this.resetState(uid); await this.send(chat, '✅ Готово.'); await this.showTable(chat, t); }
+    else { await this.send(chat, '✅ Все неполные артефакты обработаны.'); await this.showTable(chat, t, st); }
   }
   async pendingText(uid, chat, st, text) {
     const t = this.currentTable(uid, st); if (!t) return this.expired(chat);
@@ -410,7 +445,7 @@ class Bot {
     try { it = T.parseAdd(text.trim().replace(/^[+\-−–\s]+/, ''), this.cat); }
     catch (e) { return this.send(chat, `⚠️ ${esc(e.message)}\nПример: <code>7 🔴 120 1</code>`, this.pendingKb(st)); }
     let msg;
-    if (st.psign > 0) { T.mergeItem(t.items, { ...it }); msg = `${T.describe(it, this.cat)} ×${it.count}`; }
+    if (st.psign > 0) { T.mergeItem(t.items, { ...it }); msg = `➕ ${T.describe(it, this.cat)} ×${it.count}`; }
     else {
       const ex = t.items.find(e => T.itemKey(e) === T.itemKey(it));
       if (ex) { const take = Math.min(ex.count, it.count); ex.count -= take; const kept = t.items.filter(i => i.count > 0); t.items.length = 0; t.items.push(...kept); msg = `➖ ${T.describe(it, this.cat)} −${take}`; }
@@ -445,10 +480,10 @@ class Bot {
     const u = this.store.user(uid);
     if (!u.model) return 'Сначала выберите модель в меню счётчика.';
     if (!st.files.length) return 'Нет загруженных скриншотов.';
-    const wait = await this.send(chat, `Распознаю... ${st.files.length} скриншот(ов)…`);
+    const wait = await this.send(chat, `⏳ Распознаю ${st.files.length} скриншот(ов)…`);
     let res;
     try { res = await this.processShots(uid, chat, st); }
-    catch (e) { if (!(e instanceof ModelError)) throw e; await this.send(chat, `${esc(e.message.slice(0, 900))}`, this.editKb(st)); return; }
+    catch (e) { if (!(e instanceof ModelError)) throw e; await this.send(chat, `❌ ${esc(e.message.slice(0, 900))}`, this.editKb(st)); return; }
     finally { await this.safeDelete(chat, wait); }
     const [items, skipped, warns] = res; const sign = st.sign; let removed = 0;
     for (const it of items) {
@@ -462,7 +497,7 @@ class Bot {
     const kept = t.items.filter(i => i.count > 0); t.items.length = 0; t.items.push(...kept);
     this.store.saveUser(uid);
     rmrf(st.dir); fs.mkdirSync(st.dir, { recursive: true }); st.files = [];
-    const head = `${sign > 0 ? 'Добавлено' : 'Убрано'} по скринам: ${sign > 0 ? items.reduce((a, i) => a + i.count, 0) : removed}`;
+    const head = `${sign > 0 ? '➕ Добавлено' : '➖ Убрано'} по скринам: ${sign > 0 ? items.reduce((a, i) => a + i.count, 0) : removed}`;
     await this.send(chat, head + '\n' + this.resultReport(items, skipped, warns));
     await this.showTable(chat, t, st);
     if (skipped.length) await this.startPending(chat, st, skipped, sign);
